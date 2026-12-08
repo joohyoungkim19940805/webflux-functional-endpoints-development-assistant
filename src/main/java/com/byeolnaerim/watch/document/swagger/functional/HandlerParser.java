@@ -4400,15 +4400,8 @@ public class HandlerParser {
 			// System.out.println( "=== Parsing routes in method: " + routeMethodName + " ===" );
 
 			// 해당 메서드 내 GET/POST/PUT/DELETE 호출 모두 찾기
-			@SuppressWarnings("rawtypes")
-			List<CtInvocation> httpCalls = routerMethod
-				.getElements( new TypeFilter<>( CtInvocation.class ) )
-				.stream()
-				.filter( inv -> RouteParser.HTTP_METHODS.contains( inv.getExecutable().getSimpleName() ) )
-				.toList();
+			for (RouteInfo info : RouteParser.extractRoutes( routerMethod )) {
 
-			for (CtInvocation<?> httpCall : httpCalls) {
-				RouteInfo info = RouteParser.extractRouteInfoFromHttpCall( httpCall, routeMethodName );
 				HandlerParser aaa = new HandlerParser();
 				HandlerInfo handlerInfo = aaa.parseHandler( info.getHandlerInfoCtExpression(), RouteUtil.convertPathToMethodName( info.getUrl() ) );
 				CtExpression<?> xxx = info.getHandlerInfoCtExpression();

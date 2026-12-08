@@ -9,7 +9,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -23,6 +25,7 @@ import com.github.javaparser.StaticJavaParser;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.ImportDeclaration;
 import com.github.javaparser.ast.Modifier;
+import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.NodeList;
 import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
 import com.github.javaparser.ast.body.FieldDeclaration;
@@ -640,88 +643,73 @@ public class HandlerGenerator extends AbstractWatcher {
 
 					} );
 
-					// B) **구버전과 동일**: 메서드 내 "첫 번째(루트) nest"만 처리
-					Optional<MethodCallExpr> rootNestOpt = body.findFirst( MethodCallExpr.class, m -> m.getNameAsString().equals( "nest" ) );
-
-					if (rootNestOpt.isEmpty()) {
-						anyChanged |= saveFileWithFormatting( routerPath, cu );
-						continue;
-
+					Map<String, List<RouteMapping>> groups = new LinkedHashMap<>();
+					for (MethodCallExpr call : body.findAll( MethodCallExpr.class )) {
+						String prefix = groupPath( call );
+						if (prefix != null && call.getNameAsString().equals( "nest" ) && enclosingGroup( call ) == null) {
+							groups.computeIfAbsent( convertPathToMethodName( prefix ), key -> new ArrayList<>() );
+						}
+						var mapping = routeMapping( call );
+						if (mapping == null || !(mapping.isHandlerNull() || mapping.isLambdaNullReturn())) continue;
+						String root = enclosingGroup( call );
+						String name = root == null ? method.getNameAsString() : convertPathToMethodName( root );
+						groups.computeIfAbsent( name, key -> new ArrayList<>() ).add( mapping );
 					}
 
-					MethodCallExpr rootNest = rootNestOpt.get();
+					for (var group : groups.entrySet()) {
+						String classVariableName = group.getKey() + "Handler";
+						String className = capitalizeFirst( classVariableName );
+						String targetHandlerPackage = resolveTargetHandlerPackage( cu );
+						List<RouteMapping> routeMappings = group.getValue();
+						// 구버전 동일: 무조건 클래스 스켈레톤 보장
+						anyChanged |= generateOrUpdateHandlerClass( className, null, targetHandlerPackage );
 
-					// 루트에서 첫 path("...")를 찾아 그 경로로 클래스명 결정 (구버전과 동일)
-					Optional<MethodCallExpr> firstPathOptional = rootNest
-						.findFirst(
-							MethodCallExpr.class,
-							m -> m.getNameAsString().equals( "path" ) && m.getArguments().size() > 0 && m.getArgument( 0 ).isStringLiteralExpr()
-						);
+						// 각 엔드포인트 보정(핸들러 null이거나 null 반환 람다일 때만)
+						routeMappings.forEach( e -> {
+							String methodName = convertPathToMethodName( e.path )
+								.trim()
+								.replaceAll( "\\{[^}]*\\}", "" );
+							int handlerIdx = e.httpMethod.getArguments().size() - 1;
 
-					if (firstPathOptional.isEmpty()) {
-						anyChanged |= saveFileWithFormatting( routerPath, cu );
-						continue;
+							if (methodName.isBlank()) {
 
-					}
+								if (e.isHandlerNull() || e.isLambdaNullReturn()) {
+									e.httpMethod
+										.setArgument(
+											handlerIdx,
+											StaticJavaParser
+												.parseExpression(
+													"request -> { return org.springframework.web.reactive.function.server.ServerResponse.ok().bodyValue(\"\"); }"
+												)
+										);
 
-					String routerFirstPathName = convertPathToMethodName(
-						firstPathOptional.get().getArgument( 0 ).asStringLiteralExpr().getValue()
-					);
-					String classVariableName = routerFirstPathName + "Handler";
-					String className = capitalizeFirst( classVariableName );
-					String targetHandlerPackage = resolveTargetHandlerPackage( cu );
+								}
 
-					// 루트 nest 기준으로 엔드포인트 파싱(구버전 동일)
-					List<RouteMapping> routeMappings = parseRouteMappings( rootNest, method );
-
-					// 구버전 동일: 무조건 클래스 스켈레톤 보장
-					anyChanged |= generateOrUpdateHandlerClass( className, null, targetHandlerPackage );
-
-					// 각 엔드포인트 보정(핸들러 null이거나 null 반환 람다일 때만)
-					routeMappings.forEach( e -> {
-						String methodName = convertPathToMethodName( e.path )
-							.trim()
-							.replaceAll( "\\{[^}]*\\}", "" );
-						int handlerIdx = e.httpMethod.getArguments().size() - 1;
-
-						if (methodName.isBlank()) {
-
-							if (e.isHandlerNull() || e.isLambdaNullReturn()) {
+							} else if (e.isHandlerNull() || e.isLambdaNullReturn()) {
+								generateOrUpdateHandlerClass( className, methodName, targetHandlerPackage );
 								e.httpMethod
 									.setArgument(
 										handlerIdx,
-										StaticJavaParser
-											.parseExpression(
-												"request -> { return org.springframework.web.reactive.function.server.ServerResponse.ok().bodyValue(\"\"); }"
-											)
+										new MethodReferenceExpr( new NameExpr( classVariableName ), NodeList.nodeList(), methodName )
 									);
 
 							}
 
-						} else if (e.isHandlerNull() || e.isLambdaNullReturn()) {
-							generateOrUpdateHandlerClass( className, methodName, targetHandlerPackage );
-							e.httpMethod
-								.setArgument(
-									handlerIdx,
-									new MethodReferenceExpr( new NameExpr( classVariableName ), NodeList.nodeList(), methodName )
-								);
+						} );
+
+						// 구버전 동일: 파라미터 주입(없으면 추가)
+						boolean hasParam = method
+							.getParameters()
+							.stream()
+							.anyMatch( p -> p.getTypeAsString().equals( className ) );
+
+						if (! hasParam) {
+							method.addParameter( className, classVariableName );
+							cu.addImport( targetHandlerPackage + "." + className );
 
 						}
 
-					} );
-
-					// 구버전 동일: 파라미터 주입(없으면 추가)
-					boolean hasParam = method
-						.getParameters()
-						.stream()
-						.anyMatch( p -> p.getTypeAsString().equals( className ) );
-
-					if (! hasParam) {
-						method.addParameter( className, classVariableName );
-						cu.addImport( targetHandlerPackage + "." + className );
-
 					}
-
 					anyChanged |= saveFileWithFormatting( routerPath, cu );
 
 				}
@@ -1118,52 +1106,45 @@ public class HandlerGenerator extends AbstractWatcher {
 
 	}
 
-	/** 라우트 매핑 정보 추출 */
-	private List<RouteMapping> parseRouteMappings(
-		MethodCallExpr rootNest, MethodDeclaration methodDeclaration
-	) {
+	private String groupPath( MethodCallExpr call ) {
+		if (call.getArguments().size() != 2) return null;
+		Expression first = call.getArgument( 0 );
+		if (call.getNameAsString().equals( "path" ) && first.isStringLiteralExpr()) return first.asStringLiteralExpr().asString();
+		if (List.of( "nest", "andNest" ).contains( call.getNameAsString() )) return predicatePath( first );
+		return null;
+	}
 
-		List<RouteMapping> routeMappings = new ArrayList<>();
-		List<MethodCallExpr> httpMethodCalls = rootNest
-			.findAll( MethodCallExpr.class )
-			.stream()
-			.filter( this::isHttpMethodCall )
-			.toList();
-
-		for (MethodCallExpr httpMethodCall : httpMethodCalls) {
-			Expression handlerExpression = extractHandler( httpMethodCall );
-			String relativePath = extractPath( httpMethodCall );
-			routeMappings.add( new RouteMapping( httpMethodCall, relativePath.trim(), handlerExpression ) );
-
+	private String enclosingGroup( MethodCallExpr route ) {
+		String group = null;
+		for (Node child = route; child.getParentNode().isPresent(); child = child.getParentNode().get()) {
+			if (child.getParentNode().get() instanceof MethodCallExpr parent && parent.getArguments().size() == 2 && parent.getArgument( 1 ) == child) {
+				String prefix = groupPath( parent );
+				if (prefix != null) group = prefix;
+			}
 		}
-
-		return routeMappings;
-
+		return group;
 	}
 
-
-	private Expression extractHandler(
-		MethodCallExpr httpMethodCall
-	) {
-
-		return httpMethodCall.getArgument( httpMethodCall.getArguments().size() - 1 );
-
+	private String predicatePath( Expression predicate ) {
+		return predicate.findAll( MethodCallExpr.class ).stream()
+			.filter( part -> part.getNameAsString().equals( "path" ) || isHttpMethodCall( part ) )
+			.filter( part -> !part.getArguments().isEmpty() && part.getArgument( 0 ).isStringLiteralExpr() )
+			.map( part -> part.getArgument( 0 ).asStringLiteralExpr().asString() ).findFirst().orElse( null );
 	}
 
-	private String extractPath(
-		MethodCallExpr httpMethodCall
-	) {
-
-		return httpMethodCall.getArgument( 0 ).asStringLiteralExpr().asString();
-
+	private RouteMapping routeMapping( MethodCallExpr call ) {
+		if (call.getArguments().size() < 2) return null;
+		Expression first = call.getArgument( 0 );
+		String path;
+		if (isHttpMethodCall( call ) && first.isStringLiteralExpr()) path = first.asStringLiteralExpr().asString();
+		else if (List.of( "route", "andRoute" ).contains( call.getNameAsString() )) path = predicatePath( first );
+		else return null;
+		if (path == null) return null;
+		return new RouteMapping( call, path, call.getArgument( call.getArguments().size() - 1 ) );
 	}
 
-	private boolean isHttpMethodCall(
-		MethodCallExpr methodCall
-	) {
-
-		return List.of( "GET", "POST", "PUT", "DELETE" ).contains( methodCall.getNameAsString() );
-
+	private boolean isHttpMethodCall( MethodCallExpr call ) {
+		return RouteUtil.HTTP_METHODS.contains( call.getNameAsString() );
 	}
 
 	private void addHandlerRequiredImports(
@@ -1244,14 +1225,14 @@ public class HandlerGenerator extends AbstractWatcher {
 
 		public boolean isLambdaNullReturn() {
 
-			if (handlerExpression.isLambdaExpr()) {
-				var returnStmtOpt = handlerExpression.findFirst( ReturnStmt.class );
-
-				if (returnStmtOpt.isPresent()) { return "return null;".equals( returnStmtOpt.get().toString().trim().replaceAll( "\\R", "" ) ); }
-
-			}
-
-			return false;
+			if (!handlerExpression.isLambdaExpr()) return false;
+			var lambda = handlerExpression.asLambdaExpr();
+			if (lambda.getExpressionBody().isPresent()) return lambda.getExpressionBody().get().isNullLiteralExpr();
+			if (!lambda.getBody().isBlockStmt()) return false;
+			var statements = lambda.getBody().asBlockStmt().getStatements();
+			return statements.size() == 1
+				&& statements.get(0).isReturnStmt()
+				&& statements.get(0).asReturnStmt().getExpression().filter(Expression::isNullLiteralExpr).isPresent();
 
 		}
 

@@ -2,6 +2,8 @@ package com.byeolnaerim.watch;
 
 
 import java.util.List;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.stream.Stream;
 
 
@@ -10,6 +12,8 @@ import java.util.stream.Stream;
  * enum values, and simple type classification helpers.
  */
 public class RouteUtil {
+
+	public static final Set<String> HTTP_METHODS = new HashSet<>( List.of( "GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD", "TRACE" ) );
 
 	/**
 	 * 메소드 이름을 기반으로 경로를 설정합니다.

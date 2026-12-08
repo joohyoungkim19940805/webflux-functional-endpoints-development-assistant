@@ -8,10 +8,10 @@
 이 프로젝트는 “로컬 개발 중” 아래 같은 작업을 자동화하는 걸 목표로 합니다.
 
 - **Swagger(OpenAPI) JSON 자동 생성**
-  - `RouterFunction` 기반 라우팅을 파싱해서 `swagger.json`을 만들어줍니다.
+  - 체이닝한 요청 조건식과 중첩 경로를 포함해 `RouterFunction` 등록을 분석하고 OpenAPI 3.2.1 형식의 `swagger.json`을 생성합니다.
   - (옵션) MVC(@Controller) 기반도 파싱 모드로 지원합니다.
 - **AsyncAPI JSON 자동 생성 (RSocket)**
-  - `@Controller` / `@MessageMapping` 기반 RSocket 엔드포인트를 파싱해서 AsyncAPI(2.6.0) JSON을 생성합니다.
+  - `@Controller` / `@MessageMapping` 기반 RSocket 엔드포인트를 파싱해서 AsyncAPI(3.1.0) JSON을 생성합니다.
 - **RouterFunction → Handler 클래스 스캐폴딩/보정**
   - 라우터 패키지를 스캔하여 라우트 경로 기반으로 핸들러 클래스를 자동 생성/업데이트합니다.
   - 라우터 코드 안의 핸들러 참조(`handler::method`)를 자동으로 맞춰줍니다.

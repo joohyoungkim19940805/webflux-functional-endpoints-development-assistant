@@ -8,10 +8,10 @@
 This project is designed to automate repetitive tasks while you are coding locally:
 
 - **Swagger(OpenAPI) JSON generation**
-  - Parses `RouterFunction`-based routing and produces `swagger.json`.
+  - Parses `RouterFunction` registrations, including chained request predicates and nested paths, and produces OpenAPI 3.2.1 in `swagger.json`.
   - (Optional) supports a MVC(@Controller) parsing mode.
 - **AsyncAPI JSON generation (RSocket)**
-  - Parses `@Controller` / `@MessageMapping` RSocket endpoints and emits AsyncAPI(2.6.0) JSON.
+  - Parses `@Controller` / `@MessageMapping` RSocket endpoints and emits AsyncAPI(3.1.0) JSON.
 - **RouterFunction → Handler scaffolding & patching**
   - Scans router packages, generates/updates handler classes, and fixes handler references (`handler::method`).
 - **Entity → Fields Enum + CollectionNames Enum generation**

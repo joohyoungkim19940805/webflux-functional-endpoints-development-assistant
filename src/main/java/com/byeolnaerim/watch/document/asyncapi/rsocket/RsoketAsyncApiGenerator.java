@@ -5,18 +5,18 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.function.BiConsumer;
+import java.net.URI;
 import java.util.stream.Collectors;
 import com.byeolnaerim.watch.RouteUtil;
 import tools.jackson.databind.json.JsonMapper;
 
 
 /**
- * Generates an AsyncAPI 2.6.0 JSON document from parsed RSocket route metadata.
- * <p>This generator groups routes by destination, builds publish/subscribe operations,
+ * Generates an AsyncAPI 3.1.0 JSON document from parsed RSocket route metadata.
+ * <p>This generator groups routes by destination, builds receive operations and their replies,
  * emits reusable message and schema components, and attaches RSocket-specific metadata
  * through {@code x-rsocket} extension fields.</p>
- * RsoketRouteInfo 목록을 AsyncAPI(2.6.0) 문서(JSON)로 변환.
+ * RsoketRouteInfo 목록을 AsyncAPI(3.1.0) 문서(JSON)로 변환.
  * - AsyncAPI Studio로 UI 렌더링 가능
  * - nodejs/typescript에서 파싱하여 서비스/유니언 타입 코드를 만들기 쉽도록
  * RSocket 전용 메타를 x-rsocket 확장 필드에 포함
@@ -188,7 +188,7 @@ public class RsoketAsyncApiGenerator {
 	}
 
 	/**
-	 * Generates an AsyncAPI 2.6.0 JSON document from the given RSocket routes.
+	 * Generates an AsyncAPI 3.1.0 JSON document from the given RSocket routes.
 	 * <p>The generated document contains servers, channels, reusable schemas, reusable messages,
 	 * and RSocket-specific extension metadata.</p>
 	 *
@@ -211,7 +211,7 @@ public class RsoketAsyncApiGenerator {
 			options = new Options();
 
 		Map<String, Object> doc = new LinkedHashMap<>();
-		doc.put( "asyncapi", "2.6.0" );
+		doc.put( "asyncapi", "3.1.0" );
 		Map<String, Object> info = new LinkedHashMap<>();
 		info.put( "title", options.getTitle() );
 		info.put( "version", options.getVersion() );
@@ -221,7 +221,10 @@ public class RsoketAsyncApiGenerator {
 
 		Map<String, Object> servers = new LinkedHashMap<>();
 		Map<String, Object> server = new LinkedHashMap<>();
-		server.put( "url", options.getServerUrl() );
+		URI endpoint = URI.create( options.getServerUrl() );
+		if (endpoint.getRawAuthority() == null) throw new IllegalArgumentException( "Expected an absolute RSocket server URL: " + endpoint );
+		server.put( "host", endpoint.getRawAuthority() );
+		if (!endpoint.getRawPath().isEmpty()) server.put( "pathname", endpoint.getRawPath() );
 		server.put( "protocol", "rsocket" );
 		servers.put( options.getServerName(), server );
 		doc.put( "servers", servers );
@@ -235,6 +238,8 @@ public class RsoketAsyncApiGenerator {
 
 		Map<String, Object> channels = new LinkedHashMap<>();
 		doc.put( "channels", channels );
+		Map<String, Object> operations = new LinkedHashMap<>();
+		doc.put( "operations", operations );
 
 		Map<String, List<RsoketRouteInfo>> byDestination = routes
 			.stream()
@@ -245,88 +250,44 @@ public class RsoketAsyncApiGenerator {
 			List<RsoketRouteInfo> destRoutes = e.getValue();
 
 			Map<String, Object> ch = new LinkedHashMap<>();
+			ch.put( "address", destination );
 			ch.put( "description", "RSocket destination: " + destination );
 
 			Map<String, Object> params = buildChannelParameters( destRoutes, schemas );
 			if (! params.isEmpty())
 				ch.put( "parameters", params );
 
-			// publish: client -> server (request)
-			Map<String, Object> publish = new LinkedHashMap<>();
-			publish.put( "operationId", toOperationId( destination ) );
-			publish.put( "summary", "Send request to " + destination );
-
-			List<Map<String, Object>> reqMsgRefs = new ArrayList<>();
-
-			for (RsoketRouteInfo r : destRoutes) {
-				String msgKey = ensureRequestMessage( r, messages, schemas );
-				reqMsgRefs.add( Map.of( "$ref", "#/components/messages/" + msgKey ) );
-
+			String channelId = uniqueId( toOperationId( destination ), channels );
+			String channelRef = "#/channels/" + channelId;
+			Map<String, Object> channelMessages = new LinkedHashMap<>();
+			List<Map<String, String>> requests = new ArrayList<>();
+			List<Map<String, String>> replies = new ArrayList<>();
+			for (RsoketRouteInfo route : destRoutes) {
+				String request = ensureRequestMessage( route, messages, schemas );
+				channelMessages.put( request, Map.of( "$ref", "#/components/messages/" + request ) );
+				requests.add( Map.of( "$ref", channelRef + "/messages/" + request ) );
+				var handler = route.getHandlerInfo();
+				if (handler == null || handler.getResponseBodyInfo().isEmpty() ||
+						isVoid( handler.getResponseBodyInfo().values().iterator().next() )) continue;
+				String reply = ensureResponseMessage( route, messages, schemas );
+				channelMessages.put( reply, Map.of( "$ref", "#/components/messages/" + reply ) );
+				replies.add( Map.of( "$ref", channelRef + "/messages/" + reply ) );
 			}
+			ch.put( "messages", channelMessages );
+			ch.put( "x-rsocket", Map.of( "destination", destination, "routes", destRoutes.stream().map( RsoketAsyncApiGenerator::routeMeta ).toList() ) );
+			channels.put( channelId, ch );
 
-			publish.put( "message", oneOfOrSingle( reqMsgRefs ) );
-
-			// subscribe: server -> client (response). fireAndForget는 생략
-			Map<String, Object> subscribe = buildSubscribeOperation( destRoutes, messages, schemas );
-
-			// channel level extensions (코드 제너레이터용)
-			Map<String, Object> channelMeta = new LinkedHashMap<>();
-			channelMeta.put( "destination", destination );
-			channelMeta.put( "routes", destRoutes.stream().map( RsoketAsyncApiGenerator::routeMeta ).collect( Collectors.toList() ) );
-			ch.put( "x-rsocket", channelMeta );
-
-			ch.put( "publish", publish );
-			if (subscribe != null)
-				ch.put( "subscribe", subscribe );
-
-			channels.put( destination, ch );
-
+			Map<String, Object> operation = new LinkedHashMap<>();
+			operation.put( "action", "receive" );
+			operation.put( "channel", Map.of( "$ref", channelRef ) );
+			operation.put( "messages", requests );
+			if (!replies.isEmpty()) operation.put( "reply", Map.of( "channel", Map.of( "$ref", channelRef ), "messages", replies ) );
+			operations.put( channelId, operation );
 		}
 
 		doc.put( "x-format", "rsocket-asyncapi" );
 
 		return OBJECT_MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString( doc );
-
-	}
-
-	// ---------------------------
-	// Publish/Subscribe modeling
-	// ---------------------------
-
-	private static Map<String, Object> buildSubscribeOperation(
-		List<RsoketRouteInfo> destRoutes, Map<String, Object> messages, Map<String, Object> schemas
-	) {
-
-		List<Map<String, Object>> respMsgRefs = new ArrayList<>();
-		boolean hasAnyResponse = false;
-
-		for (RsoketRouteInfo r : destRoutes) {
-			RsoketHandlerInfo hi = r.getHandlerInfo();
-			if (hi == null || hi.getResponseBodyInfo().isEmpty())
-				continue;
-
-			RsoketTypeInfo resp = hi.getResponseBodyInfo().values().iterator().next();
-			if (isVoid( resp ))
-				continue;
-
-			hasAnyResponse = true;
-			String msgKey = ensureResponseMessage( r, messages, schemas );
-			respMsgRefs.add( Map.of( "$ref", "#/components/messages/" + msgKey ) );
-
-		}
-
-		if (! hasAnyResponse)
-			return null;
-
-		Map<String, Object> subscribe = new LinkedHashMap<>();
-		subscribe.put( "operationId", toOperationId( destRoutes.get( 0 ).getDestination() ) + "_reply" );
-		subscribe.put( "summary", "Receive response from " + destRoutes.get( 0 ).getDestination() );
-		subscribe.put( "message", oneOfOrSingle( respMsgRefs ) );
-
-		boolean anyFlux = destRoutes.stream().anyMatch( r -> "Flux".equals( r.getPublisher() ) );
-		subscribe.put( "x-rsocket", Map.of( "stream", anyFlux ) );
-
-		return subscribe;
 
 	}
 
@@ -341,18 +302,6 @@ public class RsoketAsyncApiGenerator {
 			return true;
 		String q = (info.getTypeRef() != null) ? info.getTypeRef().getQualifiedName() : null;
 		return "java.lang.Void".equals( q ) || "void".equals( q );
-
-	}
-
-	private static Object oneOfOrSingle(
-		List<Map<String, Object>> refs
-	) {
-
-		if (refs == null || refs.isEmpty())
-			return Map.of();
-		if (refs.size() == 1)
-			return refs.get( 0 );
-		return Map.of( "oneOf", refs );
 
 	}
 
@@ -376,7 +325,7 @@ public class RsoketAsyncApiGenerator {
 
 				Map<String, Object> param = new LinkedHashMap<>();
 				param.put( "description", "Destination variable: " + name );
-				param.put( "schema", mapType( info, schemas ) );
+				param.put( "x-schema", mapType( info, schemas ) );
 				params.put( name, param );
 
 			} );
@@ -396,9 +345,7 @@ public class RsoketAsyncApiGenerator {
 		RsoketRouteInfo route, Map<String, Object> messages, Map<String, Object> schemas
 	) {
 
-		String msgKey = safeId( route.getControllerSimpleName() + "_" + route.getMethod() + "_Request" );
-		if (messages.containsKey( msgKey ))
-			return msgKey;
+		String msgKey = uniqueId( safeId( route.getControllerSimpleName() + "_" + route.getMethod() + "_Request" ), messages );
 
 		Map<String, Object> msg = new LinkedHashMap<>();
 		msg.put( "name", msgKey );
@@ -418,9 +365,7 @@ public class RsoketAsyncApiGenerator {
 		RsoketRouteInfo route, Map<String, Object> messages, Map<String, Object> schemas
 	) {
 
-		String msgKey = safeId( route.getControllerSimpleName() + "_" + route.getMethod() + "_Response" );
-		if (messages.containsKey( msgKey ))
-			return msgKey;
+		String msgKey = uniqueId( safeId( route.getControllerSimpleName() + "_" + route.getMethod() + "_Response" ), messages );
 
 		Map<String, Object> msg = new LinkedHashMap<>();
 		msg.put( "name", msgKey );
@@ -529,6 +474,12 @@ public class RsoketAsyncApiGenerator {
 	// ---------------------------
 	// Id helpers
 	// ---------------------------
+
+	private static String uniqueId( String base, Map<String, ?> entries ) {
+		String id = base;
+		for (int suffix = 2; entries.containsKey( id ); suffix++) id = base + "_" + suffix;
+		return id;
+	}
 
 	private static String toOperationId(
 		String destination
@@ -647,7 +598,6 @@ public class RsoketAsyncApiGenerator {
 		String typeStr = null;
 		String format = null;
 		List<String> enumList = new ArrayList<>();
-		Map<String, Object> items = new LinkedHashMap<>();
 
 		if (type == String.class || "java.lang.String".equals( q ))
 			typeStr = "string";
@@ -674,46 +624,10 @@ public class RsoketAsyncApiGenerator {
 			.equals( q )) || (info != null && info.getTypeRef() != null && "List".equals( info.getTypeRef().getSimpleName() ));
 
 		if (isList) {
-			typeStr = "array";
-
-			Map<String, Object> prevMap = new LinkedHashMap<>();
-			BiConsumer<Map<String, Object>, Map<String, Object>> putMap = (parentMap, childMap) -> {
-				Object _items = childMap.get( "items" );
-				Object _enumList = childMap.get( "enum" );
-				Object _format = childMap.get( "format" );
-
-				if (childMap.containsKey( "type" ))
-					parentMap.put( "type", childMap.get( "type" ) );
-				else if (childMap.containsKey( "$ref" ))
-					parentMap.put( "$ref", childMap.get( "$ref" ) );
-
-				if (_items != null)
-					parentMap.put( "items", _items );
-				if (_format != null)
-					parentMap.put( "format", _format );
-				if (_enumList != null)
-					parentMap.put( "enum", _enumList );
-
-			};
-
-			for (int i = 0, len = info.getGenericTypes().size(); i < len; i += 1) {
-
-				if (i == 0) {
-					prevMap = mapType( info.getGenericTypes().get( i ), schemas );
-					putMap.accept( items, prevMap );
-					continue;
-
-				}
-
-				Map<String, Object> _items = (Map<String, Object>) prevMap.get( "items" );
-				Map<String, Object> nextMap = mapType( info.getGenericTypes().get( i ), schemas );
-				putMap.accept( _items, nextMap );
-				prevMap = nextMap;
-
-			}
-
+			schema.put( "type", "array" );
+			schema.put( "items", info.getGenericTypes().isEmpty() ? Map.of() : mapType( info.getGenericTypes().getFirst(), schemas ) );
+			return schema;
 		}
-
 		// date/time
 		if (type == java.time.LocalDateTime.class || type == java.time.LocalDate.class || type == java.time.LocalTime.class || type == java.util.Date.class || type == java.time.Instant.class || "java.time.LocalDateTime"
 			.equals( q ) || "java.time.LocalDate".equals( q ) || "java.time.LocalTime".equals( q ) || "java.util.Date".equals( q ) || "java.time.Instant".equals( q )) {
@@ -751,7 +665,7 @@ public class RsoketAsyncApiGenerator {
 		}
 
 		// special
-		if ((type.getSimpleName() != null && type.getSimpleName().contains( "ObjectId" )) || "org.bson.types.ObjectId".contains( q )) {
+		if ((type != null && type.getSimpleName().equals( "ObjectId" )) || "org.bson.types.ObjectId".equals( q )) {
 			typeStr = "string";
 
 		}
@@ -763,8 +677,6 @@ public class RsoketAsyncApiGenerator {
 			schema.put( "format", format );
 		if (! enumList.isEmpty())
 			schema.put( "enum", enumList );
-		if (! items.isEmpty())
-			schema.put( "items", items );
 
 		schema.put( "type", typeStr );
 		return schema;

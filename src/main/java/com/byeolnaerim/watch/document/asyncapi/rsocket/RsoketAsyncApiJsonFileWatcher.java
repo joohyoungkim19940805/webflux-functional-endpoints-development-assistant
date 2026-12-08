@@ -239,38 +239,29 @@ public class RsoketAsyncApiJsonFileWatcher extends AbstractSpoonDocumentWatcher 
 
 	}
 
-	private String generateAsyncApiJson() {
+	private String generateAsyncApiJson() throws Exception {
+		SpoonAnalysisContext analysis = analyzeSpoon(
+				SpoonAnalysisRequest
+					.of(
+						config.watchDirectory(),
+						config.sourceClasspath(),
+						config.decompileJarPaths(),
+						config.decompileJarClasses()
+					)
+			);
 
-		try {
-			SpoonAnalysisContext analysis = analyzeSpoon(
-					SpoonAnalysisRequest
-						.of(
-							config.watchDirectory(),
-							config.sourceClasspath(),
-							config.decompileJarPaths(),
-							config.decompileJarClasses()
-						)
-				);
+		RsoketParser parser = new RsoketParser( analysis.externalTypes() );
+		List<RsoketRouteInfo> routes = parser.extractRsoketRoutes( analysis.projectModel().getAllTypes() );
+		routes
+			.sort(
+				Comparator
+					.comparing( RsoketRouteInfo::getDestination )
+					.thenComparing( RsoketRouteInfo::getController )
+					.thenComparing( RsoketRouteInfo::getMethod )
+			);
 
-			RsoketParser parser = new RsoketParser( analysis.externalTypes() );
-			List<RsoketRouteInfo> routes = parser.extractRsoketRoutes( analysis.projectModel().getAllTypes() );
-			routes
-				.sort(
-					Comparator
-						.comparing( RsoketRouteInfo::getDestination )
-						.thenComparing( RsoketRouteInfo::getController )
-						.thenComparing( RsoketRouteInfo::getMethod )
-				);
-
-			RsoketAsyncApiGenerator.Options opt = new RsoketAsyncApiGenerator.Options();
-			return RsoketAsyncApiGenerator.generateAsyncApiJson( routes, opt );
-
-		} catch (Exception e) {
-			e.printStackTrace();
-
-		}
-
-		return "";
+		RsoketAsyncApiGenerator.Options opt = new RsoketAsyncApiGenerator.Options();
+		return RsoketAsyncApiGenerator.generateAsyncApiJson( routes, opt );
 
 	}
 

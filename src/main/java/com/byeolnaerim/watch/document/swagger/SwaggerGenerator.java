@@ -5,7 +5,6 @@ import java.io.File;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -26,10 +25,8 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import spoon.Launcher;
 import spoon.reflect.CtModel;
-import spoon.reflect.code.CtInvocation;
 import spoon.reflect.declaration.CtMethod;
 import spoon.reflect.reference.CtArrayTypeReference;
-import spoon.reflect.visitor.filter.TypeFilter;
 import tools.jackson.databind.json.JsonMapper;
 
 
@@ -91,7 +88,7 @@ public class SwaggerGenerator {
 		Map<String, Object> swagger = new LinkedHashMap<>();
 
 		// 기본 정보 설정
-		swagger.put( "openapi", "3.0.3" );
+		swagger.put( "openapi", "3.2.1" );
 		Map<String, Object> swaggerInfo = new LinkedHashMap<>();
 		swaggerInfo.put( "title", "Generated API Documentation" );
 		swaggerInfo.put( "version", "1.0.0" );
@@ -147,6 +144,13 @@ public class SwaggerGenerator {
 			allParams.addAll( generateParameters( routeInfo.getHandlerInfo().getQueryStringInfo(), parameters, schemas, customTypeMapper ) );
 			allParams.addAll( generateParameters( routeInfo.getHandlerInfo().getPathVariableInfo(), parameters, schemas, customTypeMapper ) );
 
+			var variables = java.util.regex.Pattern.compile( "\\{([^{}]+)\\}" ).matcher( url );
+			while (variables.find()) {
+				String variable = variables.group( 1 );
+				if (allParams.stream().noneMatch( param -> "path".equals( param.get( "in" ) ) && variable.equals( param.get( "name" ) ) )) {
+					allParams.add( Map.of( "in", "path", "name", variable, "required", true, "schema", Map.of( "type", "string" ) ) );
+				}
+			}
 			if (! allParams.isEmpty()) {
 				methodDetails.put( "parameters", allParams );
 
@@ -157,7 +161,12 @@ public class SwaggerGenerator {
 				methodDetails.put( "responses", generateResponses( routeInfo.getHandlerInfo().getResponseInfoByStatusCode(), schemas, customTypeMapper ) );
 
 			} else if (! routeInfo.getHandlerInfo().getResponseBodyInfo().isEmpty()) {
-				methodDetails.put( "responses", generateResponses( routeInfo.getHandlerInfo().getResponseBodyInfo(), schemas, customTypeMapper ) );
+				var body = bodySchema( routeInfo.getHandlerInfo().getResponseBodyInfo(), schemas, customTypeMapper );
+				methodDetails.put( "responses", Map.of( "200", Map.of( "description", generateResponseDescription( "200" ),
+					"content", Map.of( "application/json", Map.of( "schema", body ) ) ) ) );
+
+			} else {
+				methodDetails.put( "responses", Map.of( "default", Map.of( "description", "Response" ) ) );
 
 			}
 
@@ -207,21 +216,16 @@ public class SwaggerGenerator {
 
 	) {
 
-		Map<String, Object> requestBody = new LinkedHashMap<>();
-		requestBody.put( "required", true );
+		return Map.of( "required", true, "content", Map.of( "application/json",
+			Map.of( "schema", bodySchema( requestBodyInfo, schemas, customTypeMapper ) ) ) );
+	}
 
-		Map<String, Object> content = new LinkedHashMap<>();
-		requestBodyInfo.forEach( (className, info) -> {
-			String schemaName = className;
-			ensureSchema( schemaName, info, schemas, customTypeMapper );
-
-			content.put( "application/json", Map.of( "schema", Map.of( "$ref", "#/components/schemas/" + schemaName ) ) );
-
-		} );
-
-		requestBody.put( "content", content );
-		return requestBody;
-
+	private static Map<String, Object> bodySchema(
+		Map<String, HandlerInfo.Info> bodyInfo, Map<String, Object> schemas, BiPredicate<Class<?>, Map<String, Object>> customTypeMapper
+	) {
+		var alternatives = bodyInfo.values().stream()
+			.map( info -> mapType( info, schemas, customTypeMapper ) ).distinct().toList();
+		return alternatives.size() == 1 ? alternatives.getFirst() : Map.of( "anyOf", alternatives );
 	}
 
 	private static List<Map<String, Object>> generateParameters(
@@ -236,7 +240,7 @@ public class SwaggerGenerator {
 			Map<String, Object> param = new LinkedHashMap<>();
 			param.put( "name", info.getName() );
 			param.put( "in", in );
-			param.put( "required", info.getRequired() );
+			param.put( "required", in.equals( "path" ) || Boolean.TRUE.equals( info.getRequired() ) );
 			param.put( "schema", mapType( info, schemas, customTypeMapper ) );
 
 			if (info.getDescription() != null && ! info.getDescription().isBlank()) {
@@ -539,7 +543,7 @@ public class SwaggerGenerator {
 		// byte[] / Byte[] 는 바이너리 문자열로 본다.
 		if (type == byte[].class || type == Byte[].class) {
 			schema.put( "type", "string" );
-			schema.put( "format", "byte" );
+			schema.put( "contentEncoding", "base64" );
 			return schema;
 
 		}
@@ -706,7 +710,6 @@ public class SwaggerGenerator {
 		launcher.buildModel();
 
 		CtModel model = launcher.getModel();
-		Set<String> HTTP_METHODS = new HashSet<>( Arrays.asList( "GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD", "TRACE" ) );
 
 		// @Bean + RouterFunction<ServerResponse> 메서드 찾기
 		List<CtMethod<?>> routerMethods = model
@@ -721,16 +724,8 @@ public class SwaggerGenerator {
 			System.out.println( "=== Parsing routes in method: " + routeMethodName + " ===" );
 
 			// 해당 메서드 내 GET/POST/PUT/DELETE 호출 모두 찾기
-			@SuppressWarnings("rawtypes")
-			List<CtInvocation> httpCalls = routerMethod
-				.getElements( new TypeFilter<>( CtInvocation.class ) )
-				.stream()
-				.filter( inv -> HTTP_METHODS.contains( inv.getExecutable().getSimpleName() ) )
-				.toList();
 			HandlerParser handlerParser = new HandlerParser();
-
-			for (CtInvocation<?> httpCall : httpCalls) {
-				RouteInfo info = RouteParser.extractRouteInfoFromHttpCall( httpCall, routeMethodName );
+			for (RouteInfo info : RouteParser.extractRoutes( routerMethod )) {
 
 				if (info != null) {
 

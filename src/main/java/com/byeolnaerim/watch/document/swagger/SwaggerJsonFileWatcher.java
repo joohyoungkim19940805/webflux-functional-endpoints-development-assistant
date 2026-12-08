@@ -22,10 +22,8 @@ import com.byeolnaerim.watch.document.swagger.mvc.MvcParser;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 import spoon.reflect.CtModel;
-import spoon.reflect.code.CtInvocation;
 import spoon.reflect.declaration.CtMethod;
 import spoon.reflect.declaration.CtType;
-import spoon.reflect.visitor.filter.TypeFilter;
 
 
 /**
@@ -480,15 +478,8 @@ public class SwaggerJsonFileWatcher extends AbstractSpoonDocumentWatcher {
 		HandlerParser handlerParser = new HandlerParser( externalTypes );
 
 		for (CtMethod<?> routerMethod : routerMethods) {
-			@SuppressWarnings("rawtypes")
-			List<CtInvocation> httpCalls = routerMethod
-				.getElements( new TypeFilter<>( CtInvocation.class ) )
-				.stream()
-				.filter( inv -> RouteParser.HTTP_METHODS.contains( inv.getExecutable().getSimpleName() ) )
-				.toList();
+			for (RouteInfo routeInfo : RouteParser.extractRoutes( routerMethod )) {
 
-			for (CtInvocation<?> httpCall : httpCalls) {
-				RouteInfo routeInfo = RouteParser.extractRouteInfoFromHttpCall( httpCall, routerMethod.getSimpleName() );
 				routeInfo
 					.setHandlerInfo(
 						handlerParser
