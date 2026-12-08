@@ -16,6 +16,11 @@ import java.util.Map;
  */
 public class RsoketHandlerInfo {
 
+	private boolean streamingInput;
+
+	public boolean hasStreamingInput() { return streamingInput; }
+	public void setStreamingInput( boolean streamingInput ) { this.streamingInput = streamingInput; }
+
 	private Map<String, RsoketTypeInfo> payloadInfo = new LinkedHashMap<>();
 
 	private Map<String, RsoketTypeInfo> destinationVariableInfo = new LinkedHashMap<>();

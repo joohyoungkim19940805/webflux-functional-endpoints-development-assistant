@@ -2119,6 +2119,14 @@ public class HandlerParser {
 
 		}
 
+		String mediaType = null;
+		for (CtExpression<?> target = inv.getTarget(); target instanceof CtInvocation<?> call; target = call.getTarget()) {
+			if (call.getExecutable().getSimpleName().equals( "contentType" ) && !call.getArguments().isEmpty()) {
+				mediaType = RouteParser.mediaType( call.getArguments().getFirst() );
+				break;
+			}
+		}
+		handlerInfo.getResponseVariants().add( new HandlerInfo.ResponseVariant( statusCode, mediaType, info ) );
 		handlerInfo.getResponseInfoByStatusCode().put( statusCode, info );
 
 	}
@@ -2339,15 +2347,8 @@ public class HandlerParser {
 			}
 
 		} else if (name.equals( "contentType" )) {
-			handlerInfo
-				.setContentMediaTypes(
-					inv
-						.getArguments()
-						.stream()
-						.filter( e -> e.getType() != null && e.getType().getActualClass().equals( MediaType.class ) && e instanceof CtFieldAccess )
-						.map( e -> e.toString() )
-						.collect( Collectors.toList() )
-				);
+			handlerInfo.setContentMediaTypes( inv.getArguments().stream().map( RouteParser::mediaType )
+				.filter( java.util.Objects::nonNull ).toList() );
 
 		}
 

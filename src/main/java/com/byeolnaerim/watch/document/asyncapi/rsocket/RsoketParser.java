@@ -185,8 +185,10 @@ public class RsoketParser {
 			CtAnnotation<?> destVarAnn = getAnnotationBySimpleName( p, "DestinationVariable" );
 
 			RsoketTypeInfo pInfo = buildParamInfoFromTypeRef( p.getType() );
+			var adapter = org.springframework.core.ReactiveAdapterRegistry.getSharedInstance().getAdapter( pInfo.getType() );
+			boolean streaming = adapter != null && adapter.isMultiValue();
+			pInfo = streaming && !pInfo.getGenericTypes().isEmpty() ? pInfo.getGenericTypes().getFirst() : unwrapIfReactorType( pInfo );
 			pInfo.setName( p.getSimpleName() );
-			pInfo = unwrapIfReactorType( pInfo );
 
 			if (destVarAnn != null) {
 				String key = extractFirstStringFromAnnotation( destVarAnn );
@@ -199,6 +201,7 @@ public class RsoketParser {
 				info.getDestinationVariableInfo().put( pInfo.getName(), pInfo );
 
 			} else {
+				if (streaming) info.setStreamingInput( true );
 				info.getPayloadInfo().put( pInfo.getName(), pInfo );
 
 			}

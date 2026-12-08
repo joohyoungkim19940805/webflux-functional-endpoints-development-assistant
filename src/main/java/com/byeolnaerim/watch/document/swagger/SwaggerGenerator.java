@@ -101,7 +101,7 @@ public class SwaggerGenerator {
 		swagger.put( "servers", List.of( server ) );
 
 		// Paths 및 Components 설정
-		Map<String, LinkedHashMap> paths = new LinkedHashMap<>();
+		Map<String, Map<String, Map<String, Object>>> paths = new LinkedHashMap<>();
 		Map<String, Object> components = new LinkedHashMap<>();
 		Map<String, Object> schemas = new LinkedHashMap<>();
 
@@ -113,7 +113,8 @@ public class SwaggerGenerator {
 
 		routeInfos.stream().filter( e -> e.getHandlerInfo() != null ).forEach( routeInfo -> {
 
-			String url = routeInfo.getUrl();
+			Map<String, String> variables = new LinkedHashMap<>();
+			String url = openApiPath( routeInfo.getUrl(), variables );
 			String httpMethod = routeInfo.getHttpMethod().toLowerCase();
 			String tagName = routeInfo.getParentGroup() + "/" + routeInfo.getChildGroup();
 
@@ -144,33 +145,34 @@ public class SwaggerGenerator {
 			allParams.addAll( generateParameters( routeInfo.getHandlerInfo().getQueryStringInfo(), parameters, schemas, customTypeMapper ) );
 			allParams.addAll( generateParameters( routeInfo.getHandlerInfo().getPathVariableInfo(), parameters, schemas, customTypeMapper ) );
 
-			var variables = java.util.regex.Pattern.compile( "\\{([^{}]+)\\}" ).matcher( url );
-			while (variables.find()) {
-				String variable = variables.group( 1 );
-				if (allParams.stream().noneMatch( param -> "path".equals( param.get( "in" ) ) && variable.equals( param.get( "name" ) ) )) {
-					allParams.add( Map.of( "in", "path", "name", variable, "required", true, "schema", Map.of( "type", "string" ) ) );
-				}
-			}
+			variables.forEach( (variable, pattern) -> {
+				var param = allParams.stream().filter( item -> "path".equals( item.get( "in" ) ) && variable.equals( item.get( "name" ) ) )
+					.findFirst().orElseGet( () -> {
+						Map<String, Object> inferred = new LinkedHashMap<>( Map.of( "in", "path", "name", variable, "required", true, "schema", Map.of( "type", "string" ) ) );
+						allParams.add( inferred );
+						return inferred;
+					} );
+				if (pattern != null) param.put( "schema", Map.of( "type", "string", "pattern", "^(?:" + pattern + ")$" ) );
+			} );
 			if (! allParams.isEmpty()) {
 				methodDetails.put( "parameters", allParams );
 
 			}
 
 			// Response 설정
-			if (! routeInfo.getHandlerInfo().getResponseInfoByStatusCode().isEmpty()) {
-				methodDetails.put( "responses", generateResponses( routeInfo.getHandlerInfo().getResponseInfoByStatusCode(), schemas, customTypeMapper ) );
-
-			} else if (! routeInfo.getHandlerInfo().getResponseBodyInfo().isEmpty()) {
-				var body = bodySchema( routeInfo.getHandlerInfo().getResponseBodyInfo(), schemas, customTypeMapper );
-				methodDetails.put( "responses", Map.of( "200", Map.of( "description", generateResponseDescription( "200" ),
-					"content", Map.of( "application/json", Map.of( "schema", body ) ) ) ) );
-
-			} else {
-				methodDetails.put( "responses", Map.of( "default", Map.of( "description", "Response" ) ) );
-
+			var operation = paths.get( url ).putIfAbsent( httpMethod, methodDetails );
+			if (operation == null) operation = methodDetails;
+			else if (!allParams.isEmpty()) {
+				var mergedParams = (List<Map<String, Object>>) operation.computeIfAbsent( "parameters", key -> new ArrayList<>() );
+				for (var param : allParams) {
+					var existing = mergedParams.stream().filter( other -> other.get( "in" ).equals( param.get( "in" ) )
+						&& other.get( "name" ).equals( param.get( "name" ) ) ).findFirst();
+					if (existing.isEmpty()) mergedParams.add( param );
+					else if ("path".equals( param.get( "in" ) )) mergeSchema( existing.get(), "schema", param.get( "schema" ) );
+				}
 			}
-
-			((Map) paths.get( url )).put( httpMethod, methodDetails );
+			var responses = (Map<String, Map<String, Object>>) operation.computeIfAbsent( "responses", key -> new LinkedHashMap<>() );
+			addResponses( responses, routeInfo, schemas, customTypeMapper );
 
 			// Tags 생성
 			if (tagNames.add( tagName )) {
@@ -261,40 +263,92 @@ public class SwaggerGenerator {
 
 	}
 
-	@SuppressWarnings("unchecked")
-	private static Map<String, Object> generateResponses(
-		Map<String, HandlerInfo.Info> responseInfoByStatusCode, Map<String, Object> schemas, BiPredicate<Class<?>, Map<String, Object>> customTypeMapper
-
-
-	) {
-
-		Map<String, Object> responses = new LinkedHashMap<>();
-
-		responseInfoByStatusCode.forEach( (statusCode, info) -> {
-			Map<String, Object> response = new LinkedHashMap<>();
-			response.put( "description", generateResponseDescription( statusCode ) );
-
-			if (info != null) {
-				Map<String, Object> responseContent = new LinkedHashMap<>();
-				Map<String, Object> responseSchema = mapType( info, schemas, customTypeMapper );
-
-				responseContent.put( "application/json", Map.of( "schema", responseSchema ) );
-				response.put( "content", responseContent );
-
-				if (isConcreteWrapperSchema( info )) {
-					String responseSchemaName = resolveSchemaName( info );
-					ensureSchema( responseSchemaName, info, schemas, customTypeMapper );
-
-				}
-
+	/** Strip Spring's regex from OpenAPI placeholders, retaining balanced quantifiers and escaped braces. */
+	private static String openApiPath( String path, Map<String, String> variables ) {
+		StringBuilder url = new StringBuilder();
+		for (int i = 0; i < path.length(); i++) {
+			if (path.charAt( i ) != '{') { url.append( path.charAt( i ) ); continue; }
+			int end = i + 1;
+			int depth = 1;
+			boolean characterClass = false;
+			while (end < path.length()) {
+				char c = path.charAt( end );
+				if (c == '\\') { end += 2; continue; }
+				if (c == '[') characterClass = true;
+				if (c == ']') characterClass = false;
+				if (!characterClass && c == '{') depth++;
+				if (!characterClass && c == '}' && --depth == 0) break;
+				end++;
 			}
+			if (end >= path.length()) { url.append( path.substring( i ) ); break; }
+			String[] parts = path.substring( i + 1, end ).split( ":", 2 );
+			variables.put( parts[0], parts.length == 2 ? parts[1] : null );
+			url.append( '{' ).append( parts[0] ).append( '}' );
+			i = end;
+		}
+		return url.toString();
+	}
 
-			responses.put( statusCode, response );
-
+	@SuppressWarnings("unchecked")
+	private static void addResponses( Map<String, Map<String, Object>> responses, RouteInfo route, Map<String, Object> schemas,
+			BiPredicate<Class<?>, Map<String, Object>> mapper ) {
+		var handler = route.getHandlerInfo();
+		List<HandlerInfo.ResponseVariant> variants = new ArrayList<>( handler.getResponseVariants() );
+		handler.getResponseInfoByStatusCode().forEach( (status, body) -> {
+			if (variants.stream().noneMatch( v -> v.status().equals( status ) ))
+				variants.add( new HandlerInfo.ResponseVariant( status, null, body ) );
 		} );
+		if (variants.isEmpty()) handler.getResponseBodyInfo().values().forEach( body ->
+			variants.add( new HandlerInfo.ResponseVariant( "200", null, body ) ) );
+		if (variants.isEmpty()) responses.putIfAbsent( "default", Map.of( "description", "Response" ) );
+		for (var variant : variants) {
+			var response = responses.computeIfAbsent( variant.status(), k -> new LinkedHashMap<>( Map.of( "description", generateResponseDescription( k ) ) ) );
+			var body = variant.body();
+			if (body == null) continue;
+			boolean functional = route.getHandlerInfoCtExpression() != null;
+			List<String> media = variant.mediaType() != null ? List.of( variant.mediaType() )
+				: functional ? List.of() : handler.getContentMediaTypes();
+			var elementType = body.getType() == Flux.class && !body.getGenericTypes().isEmpty()
+				? body.getGenericTypes().getFirst().getType() : body.getType();
+			if (media.isEmpty()) {
+				if (elementType == org.springframework.http.codec.ServerSentEvent.class) media = List.of( "text/event-stream" );
+				else media = List.of( elementType == String.class ? "text/plain" : "application/json" );
+			}
+			var content = (Map<String, Map<String, Object>>) response.computeIfAbsent( "content", k -> new LinkedHashMap<>() );
+			for (String mime : media) {
+				boolean sse = mime.split( ";", 2 )[0].equalsIgnoreCase( "text/event-stream" );
+				boolean ndjson = mime.split( ";", 2 )[0].equalsIgnoreCase( "application/x-ndjson" );
+				var element = body;
+				if ((sse || ndjson) && body.getType() == Flux.class && !body.getGenericTypes().isEmpty()) element = body.getGenericTypes().getFirst();
+				if (!sse && !ndjson && mime.toLowerCase(java.util.Locale.ROOT).startsWith("text/") && elementType == String.class && body.getType() == Flux.class)
+					element = body.getGenericTypes().getFirst();
+				if (sse && element.getType() == org.springframework.http.codec.ServerSentEvent.class && !element.getGenericTypes().isEmpty())
+					element = element.getGenericTypes().getFirst();
+				Map<String, Object> schema = mapType( element, schemas, mapper );
+				if (isConcreteWrapperSchema( element )) ensureSchema( resolveSchemaName( element ), element, schemas, mapper );
+				if (sse) {
+					var data = element.getType() == String.class ? schema : Map.of( "type", "string", "contentMediaType", "application/json", "contentSchema", schema );
+					schema = Map.of( "type", "object", "properties", Map.of( "data", data ) );
+				}
+				var representation = content.computeIfAbsent( mime, key -> new LinkedHashMap<>() );
+				// An accept predicate selects a route; the writer may send a different media type.
+				var accepts = route.getAcceptMediaTypes();
+				if (functional && !accepts.isEmpty() && !accepts.contains( mime ))
+					representation.putIfAbsent( "x-webflux-accept", accepts.getFirst() );
+				String key = sse || ndjson ? "itemSchema" : "schema";
+				mergeSchema( representation, key, schema );
+			}
+		}
+	}
 
-		return responses;
-
+	private static void mergeSchema( Map<String, Object> target, String key, Object schema ) {
+		var previous = target.putIfAbsent( key, schema );
+		if (previous == null || previous.equals( schema )) return;
+		var alternatives = new LinkedHashSet<Object>();
+		if (previous instanceof Map<?, ?> map && map.size() == 1 && map.get( "anyOf" ) instanceof List<?> list) alternatives.addAll( list );
+		else alternatives.add( previous );
+		alternatives.add( schema );
+		target.put( key, Map.of( "anyOf", List.copyOf( alternatives ) ) );
 	}
 
 	private static String generateResponseDescription(

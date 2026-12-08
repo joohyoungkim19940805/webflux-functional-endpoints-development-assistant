@@ -9,9 +9,11 @@
 
 - **Swagger(OpenAPI) JSON 자동 생성**
   - 체이닝한 요청 조건식과 중첩 경로를 포함해 `RouterFunction` 등록을 분석하고 OpenAPI 3.2.1 형식의 `swagger.json`을 생성합니다.
+  - 상수 경로와 재할당하지 않은 지역 조건식을 추적합니다. 경로 정규식은 매개변수의 `pattern`에, SSE 데이터는 `text/event-stream`의 `itemSchema`에 기록합니다.
   - (옵션) MVC(@Controller) 기반도 파싱 모드로 지원합니다.
 - **AsyncAPI JSON 자동 생성 (RSocket)**
   - `@Controller` / `@MessageMapping` 기반 RSocket 엔드포인트를 파싱해서 AsyncAPI(3.1.0) JSON을 생성합니다.
+  - 다중 입력을 받는 핸들러는 `requestChannel`로 기록합니다. 단건 입력에서 `Flux`를 반환하는 핸들러는 `requestStream`입니다.
 - **RouterFunction → Handler 클래스 스캐폴딩/보정**
   - 라우터 패키지를 스캔하여 라우트 경로 기반으로 핸들러 클래스를 자동 생성/업데이트합니다.
   - 라우터 코드 안의 핸들러 참조(`handler::method`)를 자동으로 맞춰줍니다.

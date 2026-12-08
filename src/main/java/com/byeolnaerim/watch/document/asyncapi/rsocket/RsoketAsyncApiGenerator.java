@@ -434,16 +434,12 @@ public class RsoketAsyncApiGenerator {
 		RsoketRouteInfo r, String direction
 	) {
 
-		String interaction = "requestResponse";
-		if ("Flux".equals( r.getPublisher() ))
-			interaction = "requestStream";
-
 		boolean fireAndForget = false;
 		RsoketHandlerInfo hi = r.getHandlerInfo();
 
 		if (hi != null && ! hi.getResponseBodyInfo().isEmpty()) {
 			RsoketTypeInfo resp = hi.getResponseBodyInfo().values().iterator().next();
-			fireAndForget = isVoid( resp );
+			fireAndForget = !hi.hasStreamingInput() && isVoid( resp );
 
 		}
 
@@ -453,10 +449,15 @@ public class RsoketAsyncApiGenerator {
 		m.put( "method", r.getMethod() );
 		m.put( "destination", r.getDestination() );
 		m.put( "publisher", r.getPublisher() );
-		m.put( "interaction", interaction );
+		m.put( "interaction", interaction( r ) );
 		m.put( "fireAndForget", fireAndForget );
 		return m;
 
+	}
+
+	private static String interaction( RsoketRouteInfo route ) {
+		if (route.getHandlerInfo() != null && route.getHandlerInfo().hasStreamingInput()) return "requestChannel";
+		return "Flux".equals( route.getPublisher() ) ? "requestStream" : "requestResponse";
 	}
 
 	private static Map<String, Object> routeMeta(
@@ -467,6 +468,7 @@ public class RsoketAsyncApiGenerator {
 		m.put( "controller", r.getController() );
 		m.put( "method", r.getMethod() );
 		m.put( "publisher", r.getPublisher() );
+		m.put( "interaction", interaction( r ) );
 		return m;
 
 	}

@@ -13,6 +13,14 @@ import spoon.reflect.code.CtExpression;
 import spoon.reflect.code.CtFieldAccess;
 import spoon.reflect.code.CtInvocation;
 import spoon.reflect.code.CtLiteral;
+import spoon.reflect.code.CtBinaryOperator;
+import spoon.reflect.code.BinaryOperatorKind;
+import spoon.reflect.code.CtLocalVariable;
+import spoon.reflect.code.CtVariableRead;
+import spoon.reflect.code.CtVariableWrite;
+import spoon.reflect.declaration.CtVariable;
+import java.util.HashSet;
+import org.springframework.http.MediaType;
 import spoon.reflect.declaration.CtElement;
 import spoon.reflect.declaration.CtMethod;
 import spoon.reflect.visitor.filter.TypeFilter;
@@ -58,6 +66,59 @@ public class RouteParser {
 		return null;
 	}
 
+	// Follow constant fields and effectively final locals without executing application code.
+	private static CtExpression<?> initializer( CtVariableRead<?> read ) {
+		CtVariable<?> variable = read.getVariable().getDeclaration();
+		if (variable == null) return null;
+		if (!variable.isFinal()) {
+			if (!(variable instanceof CtLocalVariable<?> local)) return null;
+			var writes = local.getParent().getElements( new TypeFilter<>( CtVariableWrite.class ) );
+			if (writes.stream().anyMatch( write -> write.getVariable().getDeclaration() == local )) return null;
+		}
+		return variable.getDefaultExpression();
+	}
+
+	private static CtExpression<?> resolve( CtExpression<?> expression ) {
+		Set<CtExpression<?>> seen = new HashSet<>();
+		while (expression instanceof CtVariableRead<?> read && seen.add( expression )) {
+			var value = initializer( read );
+			if (value == null) break;
+			expression = value;
+		}
+		return expression;
+	}
+
+	private static String stringValue( CtExpression<?> expression ) {
+		return stringValue( expression, new HashSet<>() );
+	}
+
+	private static String stringValue( CtExpression<?> expression, Set<CtExpression<?>> resolving ) {
+		expression = resolve( expression );
+		if (expression instanceof CtLiteral<?> literal && literal.getValue() instanceof String text) return text;
+		if (expression instanceof CtBinaryOperator<?> op && op.getKind() == BinaryOperatorKind.PLUS && resolving.add( op )) {
+			String left = stringValue( op.getLeftHandOperand(), resolving );
+			String right = stringValue( op.getRightHandOperand(), resolving );
+			resolving.remove( op );
+			return left == null || right == null ? null : left + right;
+		}
+		return null;
+	}
+
+	static String mediaType( CtExpression<?> expression ) {
+		if (expression instanceof CtFieldAccess<?> field && field.getVariable().getDeclaringType() != null
+			&& MediaType.class.getName().equals( field.getVariable().getDeclaringType().getQualifiedName() )) {
+			try {
+				return MediaType.class.getField( field.getVariable().getSimpleName() ).get( null ).toString();
+			} catch (ReflectiveOperationException ignored) { return null; }
+		}
+		var value = resolve( expression );
+		if (value != expression && value instanceof CtFieldAccess<?>) return mediaType( value );
+		if (value instanceof CtInvocation<?> call && call.getArguments().size() == 1
+			&& List.of( "valueOf", "parseMediaType" ).contains( call.getExecutable().getSimpleName() ))
+			return stringValue( call.getArguments().getFirst() );
+		return null;
+	}
+
 	private static List<RouteInfo> routesFor( CtInvocation<?> call, String group ) {
 		var args = call.getArguments();
 		String verb = call.getExecutable().getSimpleName();
@@ -65,9 +126,10 @@ public class RouteParser {
 		String path = "";
 		List<List<CtInvocation<?>>> alternatives = List.of( List.of() );
 		for (var argument : args.subList( 0, args.size() - 1 )) {
-			if (argument instanceof CtLiteral<?> literal && literal.getValue() instanceof String value) path = value;
-			else if (argument instanceof CtInvocation<?> predicate) alternatives = predicateBranches( predicate );
+			String literal = stringValue( argument );
+			if (literal != null) path = literal;
 			else if (argument.getType() != null && "java.lang.String".equals( argument.getType().getQualifiedName() )) return List.of();
+			else if (resolve( argument ) instanceof CtInvocation<?> predicate) alternatives = predicateBranches( predicate );
 		}
 
 		List<RouteInfo> routes = new ArrayList<>();
@@ -90,13 +152,10 @@ public class RouteParser {
 					httpMethod = predicateMethod;
 				}
 				if ((HTTP_METHODS.contains( name ) || name.equals( "path" )) && !params.isEmpty()) {
-					if (!(params.get( 0 ) instanceof CtLiteral<?> literal && literal.getValue() instanceof String value)) {
-						segment = null;
-						break;
-					}
-					segment = value;
+					segment = stringValue( params.getFirst() );
+					if (segment == null) break;
 				}
-				if (name.equals( "accept" )) params.forEach( arg -> media.add( arg.toString() ) );
+				if (name.equals( "accept" )) params.stream().map( RouteParser::mediaType ).filter( java.util.Objects::nonNull ).forEach( media::add );
 			}
 			if (!HTTP_METHODS.contains( httpMethod ) || segment == null) continue;
 			for (String prefix : prefixes) {
@@ -124,8 +183,8 @@ public class RouteParser {
 		if (!(name.equals( "and" ) || name.equals( "or" ))) return List.of( List.of( predicate ) );
 		if (predicate.getArguments().size() != 1) return List.of();
 		List<List<CtInvocation<?>>> neutral = name.equals( "and" ) ? List.of( List.of() ) : List.of();
-		var leftBranches = predicate.getTarget() instanceof CtInvocation<?> left ? predicateBranches( left ) : neutral;
-		var rightBranches = predicate.getArguments().getFirst() instanceof CtInvocation<?> right ? predicateBranches( right ) : neutral;
+		var leftBranches = resolve( predicate.getTarget() ) instanceof CtInvocation<?> left ? predicateBranches( left ) : neutral;
+		var rightBranches = resolve( predicate.getArguments().getFirst() ) instanceof CtInvocation<?> right ? predicateBranches( right ) : neutral;
 		List<List<CtInvocation<?>>> result = new ArrayList<>();
 		if (name.equals( "or" )) {
 			result.addAll( leftBranches );
@@ -156,15 +215,18 @@ public class RouteParser {
 			CtExpression<?> prefix = args.getFirst();
 			List<String> prefixes = new ArrayList<>();
 			if (name.equals( "path" )) {
-				if (prefix instanceof CtLiteral<?> literal && literal.getValue() instanceof String value) prefixes.add( value );
+				String value = stringValue( prefix );
+				if (value != null) prefixes.add( value );
 			} else if (name.equals( "nest" ) || name.equals( "andNest" )) {
-				if (prefix instanceof CtInvocation<?> predicate) {
+				if (resolve( prefix ) instanceof CtInvocation<?> predicate) {
 					for (var branch : predicateBranches( predicate )) {
 						var pathPredicate = branch.stream().filter( part -> part.getExecutable().getSimpleName().equals( "path" )
 							|| HTTP_METHODS.contains( part.getExecutable().getSimpleName() ) ).findFirst();
 						if (pathPredicate.isEmpty() || pathPredicate.get().getArguments().isEmpty()) prefixes.add( "" );
-						else if (pathPredicate.get().getArguments().getFirst() instanceof CtLiteral<?> literal
-							&& literal.getValue() instanceof String value) prefixes.add( value );
+						else {
+							String value = stringValue( pathPredicate.get().getArguments().getFirst() );
+							if (value != null) prefixes.add( value );
+						}
 					}
 				}
 			} else continue;

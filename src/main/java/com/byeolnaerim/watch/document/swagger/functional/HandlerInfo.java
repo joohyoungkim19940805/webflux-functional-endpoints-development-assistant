@@ -31,6 +31,10 @@ public class HandlerInfo {
 	// HTTP status code -> response body 정보. body가 없는 응답(noContent 등)은 value가 null이다.
 	private Map<String, Info> responseInfoByStatusCode = new LinkedHashMap<>();
 
+	public record ResponseVariant(String status, String mediaType, Info body) {}
+	private final List<ResponseVariant> responseVariants = new ArrayList<>();
+	public List<ResponseVariant> getResponseVariants() { return responseVariants; }
+
 	// produces
 	private List<String> contentMediaTypes = new ArrayList<>();
 

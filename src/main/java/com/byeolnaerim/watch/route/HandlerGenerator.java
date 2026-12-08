@@ -13,6 +13,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.HashSet;
+import com.github.javaparser.ast.body.VariableDeclarator;
+import com.github.javaparser.ast.expr.AssignExpr;
+import com.github.javaparser.ast.expr.BinaryExpr;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import com.byeolnaerim.watch.AbstractWatcher;
@@ -657,9 +662,13 @@ public class HandlerGenerator extends AbstractWatcher {
 					}
 
 					for (var group : groups.entrySet()) {
-						String classVariableName = group.getKey() + "Handler";
-						String className = capitalizeFirst( classVariableName );
+						String defaultName = group.getKey() + "Handler";
+						String className = capitalizeFirst( defaultName );
 						String targetHandlerPackage = resolveTargetHandlerPackage( cu );
+						var parameter = method.getParameters().stream()
+							.filter( p -> p.getTypeAsString().equals( className )
+								|| p.getTypeAsString().equals( targetHandlerPackage + "." + className ) ).findFirst();
+						String classVariableName = parameter.map( Parameter::getNameAsString ).orElse( defaultName );
 						List<RouteMapping> routeMappings = group.getValue();
 						// 구버전 동일: 무조건 클래스 스켈레톤 보장
 						anyChanged |= generateOrUpdateHandlerClass( className, null, targetHandlerPackage );
@@ -698,12 +707,7 @@ public class HandlerGenerator extends AbstractWatcher {
 						} );
 
 						// 구버전 동일: 파라미터 주입(없으면 추가)
-						boolean hasParam = method
-							.getParameters()
-							.stream()
-							.anyMatch( p -> p.getTypeAsString().equals( className ) );
-
-						if (! hasParam) {
+						if (parameter.isEmpty()) {
 							method.addParameter( className, classVariableName );
 							cu.addImport( targetHandlerPackage + "." + className );
 
@@ -1109,8 +1113,8 @@ public class HandlerGenerator extends AbstractWatcher {
 	private String groupPath( MethodCallExpr call ) {
 		if (call.getArguments().size() != 2) return null;
 		Expression first = call.getArgument( 0 );
-		if (call.getNameAsString().equals( "path" ) && first.isStringLiteralExpr()) return first.asStringLiteralExpr().asString();
-		if (List.of( "nest", "andNest" ).contains( call.getNameAsString() )) return predicatePath( first );
+		if (call.getNameAsString().equals( "path" )) return sourcePath( first, new HashSet<>() );
+		if (List.of( "nest", "andNest" ).contains( call.getNameAsString() )) return sourcePath( first, new HashSet<>() );
 		return null;
 	}
 
@@ -1125,22 +1129,55 @@ public class HandlerGenerator extends AbstractWatcher {
 		return group;
 	}
 
-	private String predicatePath( Expression predicate ) {
-		return predicate.findAll( MethodCallExpr.class ).stream()
-			.filter( part -> part.getNameAsString().equals( "path" ) || isHttpMethodCall( part ) )
-			.filter( part -> !part.getArguments().isEmpty() && part.getArgument( 0 ).isStringLiteralExpr() )
-			.map( part -> part.getArgument( 0 ).asStringLiteralExpr().asString() ).findFirst().orElse( null );
+	private String sourcePath( Expression expression, Set<Expression> visiting ) {
+		if (!visiting.add( expression )) return null;
+		try {
+			if (expression.isStringLiteralExpr()) return expression.asStringLiteralExpr().asString();
+			if (expression.isEnclosedExpr()) return sourcePath( expression.asEnclosedExpr().getInner(), visiting );
+			if (expression.isBinaryExpr() && expression.asBinaryExpr().getOperator() == BinaryExpr.Operator.PLUS) {
+				String left = sourcePath( expression.asBinaryExpr().getLeft(), visiting );
+				String right = sourcePath( expression.asBinaryExpr().getRight(), visiting );
+				return left == null || right == null ? null : left + right;
+			}
+			if (expression.isMethodCallExpr()) {
+				var call = expression.asMethodCallExpr();
+				String name = call.getNameAsString();
+				if ((name.equals( "path" ) || isHttpMethodCall( call )) && !call.getArguments().isEmpty())
+					return sourcePath( call.getArgument( 0 ), visiting );
+				if (List.of( "and", "or" ).contains( name ) && call.getArguments().size() == 1) {
+					var left = call.getScope().map( scope -> sourcePath( scope, visiting ) );
+					return left.orElseGet( () -> sourcePath( call.getArgument( 0 ), visiting ) );
+				}
+				return null;
+			}
+			if (!expression.isNameExpr() && !expression.isFieldAccessExpr()) return null;
+			var declaration = expression.isNameExpr() ? expression.asNameExpr().resolve() : expression.asFieldAccessExpr().resolve();
+			Node node = declaration.toAst().orElse( null );
+			if (node == null) return null;
+			var variable = node.findFirst( VariableDeclarator.class, v -> v.getNameAsString().equals( declaration.getName() ) ).orElse( null );
+			if (variable == null) return null;
+			if (declaration.isField()) {
+				if (!(variable.getParentNode().orElse( null ) instanceof FieldDeclaration field && field.isFinal())) return null;
+			} else {
+				var method = variable.findAncestor( MethodDeclaration.class, owner -> owner.getBody().isPresent() );
+				if (method.isEmpty() || method.get().findFirst( AssignExpr.class, assign -> assign.getTarget().isNameExpr()
+					&& assign.getTarget().asNameExpr().getNameAsString().equals( declaration.getName() ) ).isPresent()) return null;
+			}
+			return variable.getInitializer().map( init -> sourcePath( init, visiting ) ).orElse( null );
+		} catch (com.github.javaparser.resolution.UnsolvedSymbolException | UnsupportedOperationException unresolved) {
+			return null;
+		} finally {
+			visiting.remove( expression );
+		}
 	}
 
 	private RouteMapping routeMapping( MethodCallExpr call ) {
 		if (call.getArguments().size() < 2) return null;
-		Expression first = call.getArgument( 0 );
-		String path;
-		if (isHttpMethodCall( call ) && first.isStringLiteralExpr()) path = first.asStringLiteralExpr().asString();
-		else if (List.of( "route", "andRoute" ).contains( call.getNameAsString() )) path = predicatePath( first );
-		else return null;
-		if (path == null) return null;
-		return new RouteMapping( call, path, call.getArgument( call.getArguments().size() - 1 ) );
+		if (!isHttpMethodCall( call ) && !List.of( "route", "andRoute" ).contains( call.getNameAsString() )) return null;
+		Expression handler = call.getArguments().getLast().orElseThrow();
+		if (!handler.isNullLiteralExpr() && !handler.isLambdaExpr()) return null;
+		String path = sourcePath( call.getArgument( 0 ), new HashSet<>() );
+		return path == null ? null : new RouteMapping( call, path, handler );
 	}
 
 	private boolean isHttpMethodCall( MethodCallExpr call ) {
